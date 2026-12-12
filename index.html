@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>SYNDICATE — Mafia P2P</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --noir-bg: #070709;
+      --noir-panel: #111216;
+      --brass: #d4af37;
+      --crimson: #b91c1c;
+    }
+    body {
+      background-color: var(--noir-bg);
+      background-image:
+        radial-gradient(circle at 50% 0%, rgba(185, 28, 28, 0.14), transparent 55%),
+        radial-gradient(circle at 15% 85%, rgba(212, 175, 55, 0.08), transparent 45%);
+      color: #f4f4f5;
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      min-height: 100dvh;
+      overflow-x: hidden;
+    }
+    .font-noir { font-family: 'Cinzel', serif; }
+
+    /* 3D Role Card Flip */
+    .perspective { perspective: 1000px; }
+    .flip-inner {
+      transition: transform 0.65s cubic-bezier(0.4, 0.2, 0.2, 1);
+      transform-style: preserve-3d;
+      position: relative;
+    }
+    .flipped .flip-inner { transform: rotateY(180deg); }
+    .flip-front, .flip-back {
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
+    }
+    .flip-back { transform: rotateY(180deg); }
+
+    .speaking-glow {
+      box-shadow: 0 0 0 3px #22c55e, 0 0 18px rgba(34, 197, 94, 0.55);
+      border-color: #22c55e !important;
+    }
+    .mafia-glow {
+      box-shadow: 0 0 0 2px #ef4444, 0 0 14px rgba(239, 68, 68, 0.4);
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 999px; }
+  </style>
+</head>
+<body class="flex flex-col justify-between select-none">
+
+  <!-- TOP HEADER -->
+  <header class="w-full border-b border-zinc-800/90 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-30">
+    <div class="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div class="flex items-center gap-2.5">
+        <span class="text-2xl">🎩</span>
+        <div>
+          <h1 class="font-noir text-lg sm:text-xl font-extrabold tracking-wider text-amber-400 leading-none">SYNDICATE</h1>
+          <p class="text-[11px] text-zinc-400 tracking-widest uppercase">Mafia • P2P Voice & Deduction</p>
+        </div>
+      </div>
+
+      <div id="headerRoomBadge" class="hidden items-center gap-2">
+        <span id="phasePill" class="px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-zinc-900 text-amber-300 border border-amber-500/30">LOBBY</span>
+        <button onclick="copyInviteLink()" class="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-mono font-bold text-zinc-200 flex items-center gap-1.5" title="Copy Invite Link">
+          <span id="headerCodeText">-----</span>
+          <span>📋</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN CONTAINER -->
+  <main class="flex-1 w-full max-w-4xl mx-auto px-4 py-5 flex flex-col gap-5">
+
+    <!-- ==================== VIEW 1: LANDING ==================== -->
+    <section id="viewLanding" class="my-auto max-w-md w-full mx-auto bg-zinc-900/90 border border-zinc-800 rounded-2xl p-6 shadow-2xl">
+      <div class="text-center mb-6">
+        <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-red-950/60 border border-amber-500/30 text-3xl mb-3">🚬</div>
+        <h2 class="font-noir text-2xl font-bold text-white">Midnight in the City</h2>
+        <p class="text-xs text-zinc-400 mt-1">Pure P2P • Built-in Voice • Secret Eliminations</p>
+      </div>
+
+      <div class="space-y-4">
+        <div>
+          <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">Alias / Name</label>
+          <input id="inputName" type="text" maxlength="16" placeholder="e.g. Don Karthik, Lucky, Vicky..."
+            class="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-amber-400 focus:outline-none text-white font-medium" />
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">Select Persona</label>
+          <div id="avatarPicker" class="grid grid-cols-6 gap-2"></div>
+        </div>
+
+        <div class="pt-2 border-t border-zinc-800 space-y-3">
+          <button onclick="createRoom()"
+            class="w-full py-3 rounded-xl bg-gradient-to-r from-red-800 to-red-700 hover:from-red-700 hover:to-red-600 text-amber-100 font-bold tracking-wide shadow-lg shadow-red-950/50 transition active:scale-[0.99]">
+            Open New Syndicate Room
+          </button>
+
+          <div class="relative flex py-1 items-center">
+            <div class="flex-grow border-t border-zinc-800"></div>
+            <span class="flex-shrink mx-3 text-xs text-zinc-500 uppercase">or enter code</span>
+            <div class="flex-grow border-t border-zinc-800"></div>
+          </div>
+
+          <div class="flex gap-2">
+            <input id="inputRoomCode" type="text" maxlength="6" placeholder="ROOM CODE"
+              class="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-amber-400 focus:outline-none text-white font-mono uppercase tracking-widest text-center font-bold" />
+            <button onclick="joinRoom()"
+              class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold transition active:scale-[0.99]">
+              Enter
+            </button>
+          </div>
+        </div>
+        <p id="landingStatus" class="text-center text-xs text-amber-400 min-h-[18px]"></p>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: LOBBY ==================== -->
+    <section id="viewLobby" class="hidden flex-col gap-5">
+      <div class="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div>
+          <p class="text-xs text-zinc-400 uppercase tracking-wider">Safehouse Code</p>
+          <div class="flex items-center gap-3">
+            <span id="lobbyCodeDisplay" class="font-mono text-3xl font-extrabold tracking-widest text-amber-400">-----</span>
+            <span id="voiceStatusPill" class="px-2.5 py-0.5 rounded-full text-[11px] bg-zinc-800 text-zinc-300 border border-zinc-700">Mic Off</span>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2 w-full sm:w-auto">
+          <button onclick="enableVoiceChat()" id="btnJoinVoice"
+            class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5">
+            🎙️ Join Voice
+          </button>
+          <button onclick="copyInviteLink()"
+            class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold border border-zinc-700">
+            🔗 Copy Link
+          </button>
+          <button onclick="shareWhatsApp()"
+            class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl bg-green-700/80 hover:bg-green-600 text-white text-xs font-semibold">
+            💬 WhatsApp
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-5">
+        <div class="md:col-span-7 bg-zinc-900/90 border border-zinc-800 rounded-2xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="font-noir font-bold text-base text-zinc-200">Crew in Room (<span id="lobbyPlayerCount">0</span>)</h3>
+            <span class="text-xs text-zinc-400">Min 3 players (6+ best)</span>
+          </div>
+          <div id="lobbyPlayerList" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5"></div>
+        </div>
+
+        <div class="md:col-span-5 bg-zinc-900/90 border border-zinc-800 rounded-2xl p-4 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between mb-3">
+              <h3 class="font-noir font-bold text-base text-amber-400">Role Deck</h3>
+              <button id="btnAutoBalance" onclick="autoBalanceRoles()" class="hidden text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-300 border border-amber-500/30">
+                ✨ Auto-Balance
+              </button>
+            </div>
+
+            <div id="roleConfigList" class="space-y-2.5 text-sm"></div>
+
+            <div class="mt-4 pt-3 border-t border-zinc-800 space-y-2 text-xs text-zinc-400">
+              <div class="flex justify-between">
+                <span>Night Hit Timer:</span>
+                <select id="cfgNightSec" onchange="broadcastLobbyConfig()" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-0.5 text-zinc-200">
+                  <option value="25">25 sec</option>
+                  <option value="35" selected>35 sec</option>
+                  <option value="45">45 sec</option>
+                </select>
+              </div>
+              <div class="flex justify-between">
+                <span>Day Debate Timer:</span>
+                <select id="cfgDaySec" onchange="broadcastLobbyConfig()" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-0.5 text-zinc-200">
+                  <option value="60">60 sec</option>
+                  <option value="120" selected>2 min</option>
+                  <option value="180">3 min</option>
+                </select>
+              </div>
+              <p class="text-[11px] text-zinc-500 pt-1">
+                🔒 Eliminated roles stay secret until game over.<br/>
+                🕶️ Mafia talk privately during Night.
+              </p>
+            </div>
+          </div>
+
+          <div class="mt-5">
+            <button id="btnStartGame" onclick="hostStartGame()" class="hidden w-full py-3 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-zinc-950 font-extrabold tracking-wide shadow-lg transition">
+              START NIGHTFALL
+            </button>
+            <p id="guestWaitMsg" class="text-center text-xs text-zinc-400 italic py-2">Waiting for the Boss (Host) to deal roles...</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: ACTIVE GAME ==================== -->
+    <section id="viewGame" class="hidden flex-col gap-4 pb-24">
+      <div class="bg-zinc-900/95 border border-zinc-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div>
+          <div class="flex items-center gap-2">
+            <span id="gamePhaseIcon" class="text-2xl">🌃</span>
+            <h2 id="gamePhaseTitle" class="font-noir text-xl font-extrabold text-white">NIGHT 1</h2>
+          </div>
+          <p id="gamePhaseSubtitle" class="text-xs text-zinc-400 mt-0.5">City lights are out. Special roles make their move.</p>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <div class="text-right">
+            <span class="block text-[10px] uppercase tracking-wider text-zinc-400">Time Left</span>
+            <span id="gameTimerText" class="font-mono text-2xl font-extrabold text-amber-400">00:35</span>
+          </div>
+          <button id="btnHostSkipPhase" onclick="hostForceNextPhase()" class="hidden px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-xs font-semibold text-zinc-200">
+            Next ⏭️
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-12 gap-4">
+        <div class="sm:col-span-5 perspective cursor-pointer" onclick="this.classList.toggle('flipped')">
+          <div id="roleFlipCard" class="flip-inner w-full h-36 rounded-2xl">
+            <div class="flip-front absolute inset-0 rounded-2xl bg-gradient-to-br from-zinc-900 to-zinc-950 border border-amber-500/30 p-4 flex flex-col items-center justify-center text-center">
+              <span class="text-3xl mb-1">🃏</span>
+              <p class="font-noir font-bold text-sm text-amber-300">YOUR SECRET ROLE</p>
+              <p class="text-[11px] text-zinc-400 mt-1">Tap card to peek / conceal</p>
+            </div>
+            <div id="roleCardBack" class="flip-back absolute inset-0 rounded-2xl bg-gradient-to-br from-red-950 via-zinc-900 to-zinc-950 border border-red-500/50 p-4 flex flex-col justify-between">
+              <div class="flex items-center justify-between">
+                <span id="myRoleBadge" class="font-noir font-extrabold text-base text-amber-300 uppercase">TOWNSPERSON</span>
+                <span id="myRoleEmoji" class="text-2xl">🧑</span>
+              </div>
+              <p id="myRoleDesc" class="text-xs text-zinc-200 leading-snug">Expose the Mafia before they take over the city.</p>
+              <p class="text-[10px] text-zinc-400 text-right">Tap to conceal</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="sm:col-span-7 bg-zinc-900/90 border border-zinc-800 rounded-2xl p-4 flex flex-col justify-between">
+          <div>
+            <span class="text-[10px] font-bold uppercase tracking-widest text-amber-400">Assignment</span>
+            <h3 id="actionPromptTitle" class="text-base font-bold text-white mt-0.5">Night Action</h3>
+            <p id="actionPromptDesc" class="text-xs text-zinc-300 mt-1">Tap a player card below.</p>
+          </div>
+          <div id="privateFeedbackBox" class="mt-3 px-3 py-2 rounded-xl bg-zinc-950/90 border border-zinc-800 text-xs text-amber-300 min-h-[34px] flex items-center">
+            Standing by...
+          </div>
+        </div>
+      </div>
+
+      <!-- Mafia Private Night Comms Box -->
+      <div id="mafiaNightCommsBox" class="hidden bg-red-950/30 border border-red-500/40 rounded-2xl p-3.5">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-bold uppercase tracking-wider text-red-400 flex items-center gap-1.5">
+            🕶️ Private Mafia Backroom (Voice & Text Open to Mafia Only)
+          </span>
+          <span id="mafiaCrewNames" class="text-[11px] text-red-300 font-medium"></span>
+        </div>
+        <div id="mafiaChatLog" class="h-20 overflow-y-auto bg-zinc-950/70 rounded-xl p-2 text-xs space-y-1 mb-2 border border-red-900/40"></div>
+        <form onsubmit="sendMafiaChat(event)" class="flex gap-2">
+          <input id="mafiaChatInput" type="text" placeholder="Whisper to the crew..."
+            class="flex-1 px-3 py-1.5 rounded-lg bg-zinc-950 border border-red-900/60 text-xs text-white focus:outline-none focus:border-red-400" />
+          <button type="submit" class="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-bold text-white">Send</button>
+        </form>
+      </div>
+
+      <div>
+        <div class="flex items-center justify-between mb-2">
+          <h3 class="font-noir text-sm font-bold uppercase tracking-wider text-zinc-300">City Lineup</h3>
+          <span id="aliveCounterText" class="text-xs text-zinc-400">0 Alive</span>
+        </div>
+        <div id="gamePlayerGrid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3"></div>
+      </div>
+
+      <div class="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-3.5">
+        <h4 class="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">📰 Morning Headlines & Log</h4>
+        <div id="gameEventLog" class="h-28 overflow-y-auto space-y-1.5 text-xs text-zinc-300 pr-1"></div>
+      </div>
+
+      <!-- Game Over Modal -->
+      <div id="gameOverModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="max-w-md w-full bg-zinc-900 border-2 border-amber-500/50 rounded-2xl p-6 text-center shadow-2xl">
+          <div id="winnerEmoji" class="text-5xl mb-2">🏆</div>
+          <h2 id="winnerTitle" class="font-noir text-2xl font-extrabold text-amber-400">TOWN WINS!</h2>
+          <p id="winnerSubtitle" class="text-xs text-zinc-300 mt-1 mb-4">The Mafia syndicate has been wiped out.</p>
+          <div class="bg-zinc-950 rounded-xl p-3 border border-zinc-800 text-left mb-5">
+            <p class="text-[11px] uppercase tracking-wider text-zinc-400 mb-2 font-bold">True Roles Unmasked</p>
+            <div id="finalRoleRevealList" class="space-y-1.5 text-xs"></div>
+          </div>
+          <button id="btnBackToLobby" onclick="hostReturnToLobby()" class="hidden w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-extrabold">
+            New Round (Back to Lobby)
+          </button>
+          <p id="guestEndWait" class="text-xs text-zinc-400 italic">Waiting for host to start a new round...</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- PERSISTENT VOICE DOCK -->
+  <footer id="voiceDock" class="hidden fixed bottom-0 inset-x-0 bg-zinc-950/95 border-t border-zinc-800 backdrop-blur-md z-40">
+    <div class="max-w-4xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <button id="btnToggleMic" onclick="toggleSelfMute()"
+          class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition">
+          <span id="micBtnIcon">🎙️</span>
+          <span id="micBtnLabel">Mic Live</span>
+        </button>
+        <div>
+          <p id="voiceRuleText" class="text-xs font-semibold text-zinc-200">City Voice Open</p>
+          <p id="voiceSubText" class="text-[10px] text-zinc-400">Direct WebRTC Audio</p>
+        </div>
+      </div>
+      <div id="activeSpeakersList" class="flex items-center gap-1 text-xs text-emerald-400 truncate max-w-[40%]"></div>
+    </div>
+  </footer>
+
+  <div id="remoteAudioContainer" class="hidden"></div>
+
+<script>
+const AVATARS = ['🎩', '🕶️', '🕵️', '💃', '🕴️', '🥃', '💼', '🎷', '👮', '🩺', '🔪', '🎭'];
+
+const ROLES = {
+  MAFIA: {
+    name: 'Mafia',
+    emoji: '🕶️',
+    team: 'MAFIA',
+    desc: 'At night, whisper with your crew and take out a target.',
+    color: 'border-red-500/60 from-red-950 via-zinc-900 to-zinc-950'
+  },
+  DETECTIVE: {
+    name: 'Detective',
+    emoji: '🕵️',
+    team: 'TOWN',
+    desc: 'Each night, investigate one player to learn if they belong to the Mafia.',
+    color: 'border-amber-500/60 from-amber-950/70 via-zinc-900 to-zinc-950'
+  },
+  DOCTOR: {
+    name: 'Doctor',
+    emoji: '🩺',
+    team: 'TOWN',
+    desc: 'Each night, patch up one player (including yourself) against a Mafia hit.',
+    color: 'border-emerald-500/60 from-emerald-950 via-zinc-900 to-zinc-950'
+  },
+  VIGILANTE: {
+    name: 'Vigilante',
+    emoji: '🔫',
+    team: 'TOWN',
+    desc: 'If eliminated by hit or vote, fire a parting shot at one player.',
+    color: 'border-orange-500/60 from-orange-950 via-zinc-900 to-zinc-950'
+  },
+  TOWNSPERSON: {
+    name: 'Townsperson',
+    emoji: '🧑',
+    team: 'TOWN',
+    desc: 'Read the room during daytime debates and vote out the Mafia.',
+    color: 'border-sky-500/50 from-zinc-800 via-zinc-900 to-zinc-950'
+  }
+};
+
+const ICE_SERVERS = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ]
+};
+
+let peer = null, myId = null, myName = '', myAvatar = AVATARS[0], roomCode = '', isHost = false;
+const hostConnections = {};
+let connToHost = null;
+
+let localStream = null, userMutedSelf = false, voiceEnabled = false;
+const mediaCalls = {}, remoteAudios = {};
+
+let publicState = {
+  phase: 'LOBBY',
+  dayNumber: 0,
+  timer: 0,
+  players: [],
+  roleDeck: { MAFIA: 1, DETECTIVE: 1, DOCTOR: 1, VIGILANTE: 0, TOWNSPERSON: 2 },
+  cfgNightSec: 35,
+  cfgDaySec: 120,
+  votes: {},
+  vigilanteId: null,
+  logs: [],
+  winner: null,
+  revealedRoles: null
+};
+
+let mySecretRole = null, myMafiaCrew = [], mySelectedTarget = null, lastDoctorTarget = null;
+let hostSecretRoles = {};
+let hostNightActions = { mafiaVotes: {}, detectiveTarg
