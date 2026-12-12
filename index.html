@@ -396,4 +396,855 @@ let publicState = {
 
 let mySecretRole = null, myMafiaCrew = [], mySelectedTarget = null, lastDoctorTarget = null;
 let hostSecretRoles = {};
-let hostNightActions = { mafiaVotes: {}, detectiveTarg
+let hostNightActions = { mafiaVotes: {}, detectiveTarget: null, doctorTarget: null, doctorPrevTarget: null };
+let hostTimerInterval = null, hostNextPhaseAfterShot = 'DAY';
+
+window.addEventListener('DOMContentLoaded', () => {
+  const picker = document.getElementById('avatarPicker');
+  AVATARS.forEach((av, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = av;
+    btn.className = `text-2xl py-2 rounded-xl border transition ${idx === 0 ? 'bg-amber-500/20 border-amber-400' : 'bg-zinc-950 border-zinc-800 hover:border-zinc-600'}`;
+    btn.onclick = () => {
+      myAvatar = av;
+      [...picker.children].forEach(c => c.className = 'text-2xl py-2 rounded-xl border bg-zinc-950 border-zinc-800 hover:border-zinc-600 transition');
+      btn.className = 'text-2xl py-2 rounded-xl border bg-amber-500/20 border-amber-400 transition';
+    };
+    picker.appendChild(btn);
+  });
+
+  const savedName = localStorage.getItem('syndicate_name');
+  if (savedName) document.getElementById('inputName').value = savedName;
+
+  const urlRoom = new URLSearchParams(window.location.search).get('room');
+  if (urlRoom) document.getElementById('inputRoomCode').value = urlRoom.toUpperCase();
+});
+
+function generateRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return code;
+}
+
+function setLandingStatus(msg) { document.getElementById('landingStatus').textContent = msg; }
+
+function createRoom() {
+  myName = document.getElementById('inputName').value.trim() || 'The Boss';
+  localStorage.setItem('syndicate_name', myName);
+  isHost = true;
+  roomCode = generateRoomCode();
+  setLandingStatus('Opening safehouse...');
+  peer = new Peer(`syndicate-${roomCode}`, { config: ICE_SERVERS });
+
+  peer.on('open', (id) => {
+    myId = id;
+    publicState.players = [{ id: myId, name: myName, avatar: myAvatar, alive: true, voiceReady: false }];
+    enterLobbyUI();
+  });
+  peer.on('connection', (conn) => {
+    conn.on('open', () => { hostConnections[conn.peer] = conn; });
+    conn.on('data', (msg) => handleHostReceiveData(conn.peer, msg));
+    conn.on('close', () => handlePlayerDisconnect(conn.peer));
+  });
+  peer.on('call', (call) => answerIncomingVoiceCall(call));
+  peer.on('error', (err) => setLandingStatus(`Error: ${err.type}`));
+}
+
+function joinRoom() {
+  myName = document.getElementById('inputName').value.trim() || 'Operative';
+  localStorage.setItem('syndicate_name', myName);
+  const codeInput = document.getElementById('inputRoomCode').value.trim().toUpperCase();
+  if (codeInput.length < 4) return setLandingStatus('Enter a valid room code.');
+
+  isHost = false;
+  roomCode = codeInput;
+  setLandingStatus(`Connecting to ${roomCode}...`);
+  peer = new Peer({ config: ICE_SERVERS });
+
+  peer.on('open', (id) => {
+    myId = id;
+    connToHost = peer.connect(`syndicate-${roomCode}`, { reliable: true });
+    connToHost.on('open', () => {
+      connToHost.send({ type: 'JOIN', name: myName, avatar: myAvatar });
+      enterLobbyUI();
+    });
+    connToHost.on('data', (msg) => handleClientReceiveData(msg));
+    connToHost.on('close', () => { alert('Disconnected from host.'); location.reload(); });
+  });
+  peer.on('call', (call) => answerIncomingVoiceCall(call));
+  peer.on('error', (err) => setLandingStatus(`Join failed (${err.type}).`));
+}
+
+function sendToHost(payload) {
+  if (isHost) handleHostReceiveData(myId, payload);
+  else if (connToHost && connToHost.open) connToHost.send(payload);
+}
+
+function broadcastState() {
+  if (!isHost) return;
+  const packet = { type: 'STATE_SYNC', state: publicState };
+  Object.values(hostConnections).forEach(conn => { if (conn.open) conn.send(packet); });
+  handleClientReceiveData(packet);
+}
+
+/* Voice WebRTC */
+async function enableVoiceChat() {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    voiceEnabled = true;
+    document.getElementById('voiceStatusPill').textContent = '🎙️ Mic Ready';
+    document.getElementById('voiceStatusPill').className = 'px-2.5 py-0.5 rounded-full text-[11px] bg-emerald-950 text-emerald-300 border border-emerald-500/40';
+    document.getElementById('btnJoinVoice').textContent = '✅ Voice Active';
+    document.getElementById('voiceDock').classList.remove('hidden');
+
+    monitorAudioLevel(localStream, (speaking) => highlightSpeakingCard(myId, speaking));
+    sendToHost({ type: 'VOICE_READY', ready: true });
+
+    publicState.players.forEach(p => {
+      if (p.id !== myId && !mediaCalls[p.id]) initiateVoiceCall(p.id);
+    });
+    enforcePhaseVoiceRules();
+  } catch (e) {
+    alert('Mic access blocked or unavailable. You can still play via on-screen actions.');
+  }
+}
+
+function initiateVoiceCall(targetPeerId) {
+  if (!localStream || mediaCalls[targetPeerId]) return;
+  const call = peer.call(targetPeerId, localStream);
+  if (!call) return;
+  mediaCalls[targetPeerId] = call;
+  call.on('stream', (s) => attachRemoteAudio(targetPeerId, s));
+  call.on('close', () => removeRemoteAudio(targetPeerId));
+}
+
+function answerIncomingVoiceCall(call) {
+  mediaCalls[call.peer] = call;
+  call.answer(localStream || undefined);
+  call.on('stream', (s) => attachRemoteAudio(call.peer, s));
+  call.on('close', () => removeRemoteAudio(call.peer));
+}
+
+function attachRemoteAudio(peerId, stream) {
+  let audioEl = remoteAudios[peerId];
+  if (!audioEl) {
+    audioEl = document.createElement('audio');
+    audioEl.autoplay = true;
+    audioEl.playsInline = true;
+    document.getElementById('remoteAudioContainer').appendChild(audioEl);
+    remoteAudios[peerId] = audioEl;
+  }
+  audioEl.srcObject = stream;
+  monitorAudioLevel(stream, (speaking) => highlightSpeakingCard(peerId, speaking));
+  enforcePhaseVoiceRules();
+}
+
+function removeRemoteAudio(peerId) {
+  if (remoteAudios[peerId]) { remoteAudios[peerId].remove(); delete remoteAudios[peerId]; }
+  delete mediaCalls[peerId];
+}
+
+function toggleSelfMute() { userMutedSelf = !userMutedSelf; enforcePhaseVoiceRules(); }
+
+function enforcePhaseVoiceRules() {
+  const me = publicState.players.find(p => p.id === myId);
+  const amAlive = me ? me.alive : true;
+  const phase = publicState.phase;
+  const isMafia = mySecretRole === 'MAFIA';
+  const mafiaSet = new Set(myMafiaCrew.map(m => m.id));
+
+  let canTransmit = false;
+  let ruleLabel = 'City Voice Open';
+  let subLabel = 'All alive players can speak';
+
+  if (phase === 'LOBBY' || phase === 'GAME_OVER') {
+    canTransmit = true;
+    ruleLabel = 'Safehouse Voice Open';
+    subLabel = 'Everyone can hear and talk';
+  } else if (!amAlive) {
+    canTransmit = false;
+    ruleLabel = '👻 Eliminated (Muted)';
+    subLabel = 'Eliminated players stay silent until game over';
+  } else if (phase === 'NIGHT') {
+    if (isMafia) {
+      canTransmit = true;
+      ruleLabel = '🕶️ Private Mafia Voice';
+      subLabel = 'Only alive Mafia members hear each other';
+    } else {
+      canTransmit = false;
+      ruleLabel = '🌃 Night Silence';
+      subLabel = 'Town is asleep — voice auto-muted';
+    }
+  } else {
+    canTransmit = true;
+    ruleLabel = '☀️ Daytime Debate Live';
+    subLabel = 'Argue your case and spot the Mafia';
+  }
+
+  if (localStream) {
+    const active = canTransmit && !userMutedSelf;
+    localStream.getAudioTracks().forEach(t => t.enabled = active);
+  }
+
+  Object.entries(remoteAudios).forEach(([peerId, audioEl]) => {
+    const sender = publicState.players.find(p => p.id === peerId);
+    if (phase === 'LOBBY' || phase === 'GAME_OVER') {
+      audioEl.muted = false;
+    } else if (phase === 'NIGHT') {
+      audioEl.muted = !(amAlive && isMafia && mafiaSet.has(peerId) && sender && sender.alive);
+    } else {
+      audioEl.muted = !(sender && sender.alive);
+    }
+  });
+
+  const btn = document.getElementById('btnToggleMic');
+  document.getElementById('voiceRuleText').textContent = ruleLabel;
+  document.getElementById('voiceSubText').textContent = subLabel;
+
+  if (!canTransmit) {
+    btn.className = 'px-4 py-2 rounded-xl bg-zinc-800 text-zinc-500 text-xs font-bold flex items-center gap-1.5 cursor-not-allowed';
+    document.getElementById('micBtnIcon').textContent = '🔒';
+    document.getElementById('micBtnLabel').textContent = 'Auto-Muted';
+  } else if (userMutedSelf) {
+    btn.className = 'px-4 py-2 rounded-xl bg-red-900/80 hover:bg-red-800 text-red-200 text-xs font-bold flex items-center gap-1.5';
+    document.getElementById('micBtnIcon').textContent = '🔇';
+    document.getElementById('micBtnLabel').textContent = 'Muted';
+  } else {
+    btn.className = 'px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5';
+    document.getElementById('micBtnIcon').textContent = '🎙️';
+    document.getElementById('micBtnLabel').textContent = 'Mic Live';
+  }
+}
+
+function monitorAudioLevel(stream, cb) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    setInterval(() => {
+      analyser.getByteFrequencyData(data);
+      const avg = data.reduce((a, b) => a + b, 0) / data.length;
+      cb(avg > 18);
+    }, 180);
+  } catch (e) {}
+}
+
+function highlightSpeakingCard(peerId, speaking) {
+  const el = document.getElementById(`player-card-${peerId}`);
+  if (!el) return;
+  el.classList.toggle('speaking-glow', speaking);
+}
+
+/* Lobby */
+function enterLobbyUI() {
+  document.getElementById('viewLanding').classList.add('hidden');
+  document.getElementById('viewLobby').classList.remove('hidden');
+  document.getElementById('viewLobby').classList.add('flex');
+  document.getElementById('headerRoomBadge').classList.remove('hidden');
+  document.getElementById('headerRoomBadge').classList.add('flex');
+  document.getElementById('headerCodeText').textContent = roomCode;
+  document.getElementById('lobbyCodeDisplay').textContent = roomCode;
+
+  if (isHost) {
+    document.getElementById('btnAutoBalance').classList.remove('hidden');
+    document.getElementById('btnStartGame').classList.remove('hidden');
+    document.getElementById('guestWaitMsg').classList.add('hidden');
+    autoBalanceRoles();
+  } else {
+    document.getElementById('cfgNightSec').disabled = true;
+    document.getElementById('cfgDaySec').disabled = true;
+  }
+  renderLobby();
+}
+
+function autoBalanceRoles() {
+  if (!isHost) return;
+  const n = Math.max(3, publicState.players.length);
+  const mafia = n >= 8 ? 3 : n >= 5 ? 2 : 1;
+  const detective = 1;
+  const doctor = n >= 4 ? 1 : 0;
+  const vigilante = n >= 7 ? 1 : 0;
+  const town = Math.max(1, n - (mafia + detective + doctor + vigilante));
+  publicState.roleDeck = { MAFIA: mafia, DETECTIVE: detective, DOCTOR: doctor, VIGILANTE: vigilante, TOWNSPERSON: town };
+  broadcastState();
+}
+
+function adjustRoleCount(roleKey, delta) {
+  if (!isHost) return;
+  const next = (publicState.roleDeck[roleKey] || 0) + delta;
+  if (next < 0 || (roleKey === 'MAFIA' && next < 1)) return;
+  publicState.roleDeck[roleKey] = next;
+  broadcastState();
+}
+
+function broadcastLobbyConfig() {
+  if (!isHost) return;
+  publicState.cfgNightSec = parseInt(document.getElementById('cfgNightSec').value, 10);
+  publicState.cfgDaySec = parseInt(document.getElementById('cfgDaySec').value, 10);
+  broadcastState();
+}
+
+function renderLobby() {
+  document.getElementById('lobbyPlayerCount').textContent = publicState.players.length;
+  document.getElementById('lobbyPlayerList').innerHTML = publicState.players.map(p => `
+    <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-3 flex flex-col items-center text-center relative">
+      <span class="text-3xl mb-1">${p.avatar}</span>
+      <span class="text-xs font-bold text-white truncate w-full">${escapeHtml(p.name)}</span>
+      <span class="text-[10px] mt-1 ${p.voiceReady ? 'text-emerald-400' : 'text-zinc-500'}">${p.voiceReady ? '🎙️ Voice On' : '🔇 No Mic'}</span>
+      ${p.id === `syndicate-${roomCode}` ? '<span class="absolute top-1.5 right-1.5 text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">HOST</span>' : ''}
+    </div>
+  `).join('');
+
+  let total = 0;
+  document.getElementById('roleConfigList').innerHTML = Object.entries(ROLES).map(([key, info]) => {
+    const count = publicState.roleDeck[key] || 0;
+    total += count;
+    return `
+      <div class="flex items-center justify-between bg-zinc-950/90 px-3 py-2 rounded-xl border border-zinc-800/80">
+        <div class="flex items-center gap-2"><span>${info.emoji}</span><span class="font-semibold text-zinc-200">${info.name}</span></div>
+        <div class="flex items-center gap-2">
+          ${isHost ? `<button onclick="adjustRoleCount('${key}', -1)" class="w-6 h-6 rounded bg-zinc-800 hover:bg-zinc-700 text-white font-bold">-</button>` : ''}
+          <span class="w-5 text-center font-mono font-bold text-amber-400">${count}</span>
+          ${isHost ? `<button onclick="adjustRoleCount('${key}', 1)" class="w-6 h-6 rounded bg-zinc-800 hover:bg-zinc-700 text-white font-bold">+</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('') + `<div class="flex justify-between text-xs pt-1 px-1 ${total === publicState.players.length ? 'text-emerald-400' : 'text-amber-400'}"><span>Deck Size:</span><span class="font-bold">${total} / ${publicState.players.length}</span></div>`;
+
+  if (!isHost) {
+    document.getElementById('cfgNightSec').value = publicState.cfgNightSec;
+    document.getElementById('cfgDaySec').value = publicState.cfgDaySec;
+  }
+}
+
+/* Host Game Engine */
+function hostStartGame() {
+  if (!isHost) return;
+  const players = publicState.players;
+  if (players.length < 3) return alert('Need at least 3 players.');
+
+  let deck = [];
+  Object.entries(publicState.roleDeck).forEach(([k, c]) => { for (let i = 0; i < c; i++) deck.push(k); });
+  while (deck.length < players.length) deck.push('TOWNSPERSON');
+  deck = deck.slice(0, players.length);
+
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+
+  hostSecretRoles = {};
+  const mafiaList = [];
+  players.forEach((p, idx) => {
+    p.alive = true;
+    hostSecretRoles[p.id] = deck[idx];
+    if (deck[idx] === 'MAFIA') mafiaList.push({ id: p.id, name: p.name });
+  });
+
+  players.forEach(p => {
+    const role = hostSecretRoles[p.id];
+    const packet = { type: 'SECRET_ROLE', role, mafiaCrew: role === 'MAFIA' ? mafiaList : [] };
+    if (p.id === myId) handleClientReceiveData(packet);
+    else if (hostConnections[p.id]) hostConnections[p.id].send(packet);
+  });
+
+  hostNightActions = { mafiaVotes: {}, detectiveTarget: null, doctorTarget: null, doctorPrevTarget: null };
+  publicState.dayNumber = 1;
+  publicState.winner = null;
+  publicState.revealedRoles = null;
+  publicState.votes = {};
+  publicState.logs = ['🌃 The syndicate stirs. Peek at your secret role card!'];
+  startHostPhase('REVEAL', 10);
+}
+
+function startHostPhase(phaseName, durationSec) {
+  if (!isHost) return;
+  clearInterval(hostTimerInterval);
+  publicState.phase = phaseName;
+  publicState.timer = durationSec;
+
+  if (phaseName === 'NIGHT') {
+    hostNightActions.mafiaVotes = {};
+    hostNightActions.detectiveTarget = null;
+    hostNightActions.doctorTarget = null;
+    addLog(`🌃 Night ${publicState.dayNumber} falls over the city.`);
+  } else if (phaseName === 'DAY') {
+    addLog(`☀️ Morning breaks on Day ${publicState.dayNumber}. Debate who is running the syndicate!`);
+  } else if (phaseName === 'VOTE') {
+    publicState.votes = {};
+    addLog(`⚖️ Vote open! Select a suspect to eliminate.`);
+  }
+
+  broadcastState();
+  hostTimerInterval = setInterval(() => {
+    publicState.timer -= 1;
+    if (publicState.timer <= 0) { clearInterval(hostTimerInterval); advanceHostPhase(); }
+    else broadcastState();
+  }, 1000);
+}
+
+function hostForceNextPhase() {
+  if (!isHost) return;
+  clearInterval(hostTimerInterval);
+  advanceHostPhase();
+}
+
+function advanceHostPhase() {
+  const phase = publicState.phase;
+  if (phase === 'REVEAL') startHostPhase('NIGHT', publicState.cfgNightSec);
+  else if (phase === 'NIGHT') resolveNightPhase();
+  else if (phase === 'VIGILANTE_SHOT') {
+    publicState.vigilanteId = null;
+    if (!checkHostWinCondition()) {
+      if (hostNextPhaseAfterShot === 'DAY') startHostPhase('DAY', publicState.cfgDaySec);
+      else { publicState.dayNumber += 1; startHostPhase('NIGHT', publicState.cfgNightSec); }
+    }
+  } else if (phase === 'DAY') startHostPhase('VOTE', 40);
+  else if (phase === 'VOTE') resolveVotePhase();
+}
+
+function resolveNightPhase() {
+  const tally = {};
+  Object.values(hostNightActions.mafiaVotes).forEach(tid => { tally[tid] = (tally[tid] || 0) + 1; });
+
+  let targetId = null, max = 0;
+  Object.entries(tally).forEach(([tid, cnt]) => { if (cnt > max) { max = cnt; targetId = tid; } });
+
+  const savedId = hostNightActions.doctorTarget;
+  hostNightActions.doctorPrevTarget = savedId;
+
+  if (!targetId || targetId === savedId) {
+    addLog('🌅 Quiet morning — nobody was hit last night.');
+    startHostPhase('DAY', publicState.cfgDaySec);
+    return;
+  }
+
+  const victim = publicState.players.find(p => p.id === targetId);
+  if (victim) {
+    victim.alive = false;
+    addLog(`💀 ${victim.name} was taken out during the night. (Role remains secret)`);
+  }
+
+  if (checkHostWinCondition()) return;
+
+  if (victim && hostSecretRoles[victim.id] === 'VIGILANTE') {
+    publicState.vigilanteId = victim.id;
+    hostNextPhaseAfterShot = 'DAY';
+    addLog(`🔫 Vigilante ${victim.name} is lining up a final shot!`);
+    startHostPhase('VIGILANTE_SHOT', 20);
+    return;
+  }
+  startHostPhase('DAY', publicState.cfgDaySec);
+}
+
+function resolveVotePhase() {
+  const tally = {};
+  Object.values(publicState.votes).forEach(tid => { tally[tid] = (tally[tid] || 0) + 1; });
+
+  let topId = null, max = 0, tie = false;
+  Object.entries(tally).forEach(([tid, cnt]) => {
+    if (cnt > max) { max = cnt; topId = tid; tie = false; }
+    else if (cnt === max && max > 0) tie = true;
+  });
+
+  if (!topId || tie) {
+    addLog('⚖️ Vote tied — nobody eliminated today.');
+    publicState.dayNumber += 1;
+    startHostPhase('NIGHT', publicState.cfgNightSec);
+    return;
+  }
+
+  const elim = publicState.players.find(p => p.id === topId);
+  if (elim) {
+    elim.alive = false;
+    addLog(`🚫 The city voted out ${elim.name} (${max} votes). (Role remains secret)`);
+  }
+
+  if (checkHostWinCondition()) return;
+
+  if (elim && hostSecretRoles[elim.id] === 'VIGILANTE') {
+    publicState.vigilanteId = elim.id;
+    hostNextPhaseAfterShot = 'NIGHT';
+    addLog(`🔫 Vigilante ${elim.name} takes a parting shot!`);
+    startHostPhase('VIGILANTE_SHOT', 20);
+    return;
+  }
+
+  publicState.dayNumber += 1;
+  startHostPhase('NIGHT', publicState.cfgNightSec);
+}
+
+function checkHostWinCondition() {
+  let aliveMafia = 0, aliveTown = 0;
+  publicState.players.forEach(p => {
+    if (!p.alive) return;
+    if (hostSecretRoles[p.id] === 'MAFIA') aliveMafia++;
+    else aliveTown++;
+  });
+
+  if (aliveMafia === 0) {
+    publicState.winner = 'TOWN';
+    publicState.phase = 'GAME_OVER';
+    publicState.revealedRoles = { ...hostSecretRoles };
+    addLog('🏆 TOWN WINS! All Mafia members are gone.');
+    broadcastState();
+    return true;
+  }
+  if (aliveMafia >= aliveTown) {
+    publicState.winner = 'MAFIA';
+    publicState.phase = 'GAME_OVER';
+    publicState.revealedRoles = { ...hostSecretRoles };
+    addLog('🕶️ MAFIA WINS! The syndicate controls the city.');
+    broadcastState();
+    return true;
+  }
+  return false;
+}
+
+function hostReturnToLobby() {
+  if (!isHost) return;
+  clearInterval(hostTimerInterval);
+  publicState.phase = 'LOBBY';
+  publicState.winner = null;
+  publicState.revealedRoles = null;
+  publicState.players.forEach(p => p.alive = true);
+  broadcastState();
+}
+
+function addLog(text) {
+  publicState.logs.unshift(text);
+  if (publicState.logs.length > 30) publicState.logs.pop();
+}
+
+function handleHostReceiveData(senderId, msg) {
+  if (!isHost) return;
+  if (msg.type === 'JOIN') {
+    if (publicState.phase !== 'LOBBY') return;
+    if (!publicState.players.find(p => p.id === senderId)) {
+      publicState.players.push({ id: senderId, name: msg.name.slice(0, 16), avatar: msg.avatar || '🧑', alive: true, voiceReady: false });
+      autoBalanceRoles();
+    }
+  } else if (msg.type === 'VOICE_READY') {
+    const p = publicState.players.find(x => x.id === senderId);
+    if (p) p.voiceReady = msg.ready;
+    broadcastState();
+  } else if (msg.type === 'NIGHT_ACTION') {
+    if (publicState.phase !== 'NIGHT') return;
+    const sender = publicState.players.find(p => p.id === senderId);
+    if (!sender || !sender.alive) return;
+    const role = hostSecretRoles[senderId];
+
+    if (role === 'MAFIA') {
+      hostNightActions.mafiaVotes[senderId] = msg.targetId;
+      const tName = publicState.players.find(p => p.id === msg.targetId)?.name || 'Target';
+      relayToMafia({ type: 'MAFIA_CHAT', sender: '🎯 Hit Mark', text: `${sender.name} picked ${tName}.` });
+    } else if (role === 'DETECTIVE' && !hostNightActions.detectiveTarget) {
+      hostNightActions.detectiveTarget = msg.targetId;
+      const target = publicState.players.find(p => p.id === msg.targetId);
+      const isMafia = hostSecretRoles[msg.targetId] === 'MAFIA';
+      const pkt = { type: 'DETECTIVE_RESULT', targetName: target ? target.name : 'Player', isMafia };
+      if (senderId === myId) handleClientReceiveData(pkt);
+      else if (hostConnections[senderId]) hostConnections[senderId].send(pkt);
+    } else if (role === 'DOCTOR') {
+      if (msg.targetId === hostNightActions.doctorPrevTarget) return;
+      hostNightActions.doctorTarget = msg.targetId;
+    }
+  } else if (msg.type === 'DAY_VOTE') {
+    if (publicState.phase !== 'VOTE') return;
+    const voter = publicState.players.find(p => p.id === senderId);
+    if (!voter || !voter.alive) return;
+    publicState.votes[senderId] = msg.targetId;
+    broadcastState();
+  } else if (msg.type === 'VIGILANTE_FIRE') {
+    if (publicState.phase !== 'VIGILANTE_SHOT' || senderId !== publicState.vigilanteId) return;
+    clearInterval(hostTimerInterval);
+    const shotVictim = publicState.players.find(p => p.id === msg.targetId);
+    if (shotVictim && shotVictim.alive) {
+      shotVictim.alive = false;
+      addLog(`💥 Vigilante shot ${shotVictim.name}! (Role remains secret)`);
+    }
+    publicState.vigilanteId = null;
+    if (!checkHostWinCondition()) {
+      if (hostNextPhaseAfterShot === 'DAY') startHostPhase('DAY', publicState.cfgDaySec);
+      else { publicState.dayNumber += 1; startHostPhase('NIGHT', publicState.cfgNightSec); }
+    }
+  } else if (msg.type === 'MAFIA_CHAT') {
+    if (publicState.phase !== 'NIGHT' || hostSecretRoles[senderId] !== 'MAFIA') return;
+    const sender = publicState.players.find(p => p.id === senderId);
+    if (!sender || !sender.alive) return;
+    relayToMafia({ type: 'MAFIA_CHAT', sender: sender.name, text: msg.text.slice(0, 140) });
+  }
+}
+
+function relayToMafia(packet) {
+  Object.entries(hostSecretRoles).forEach(([pid, role]) => {
+    if (role === 'MAFIA') {
+      if (pid === myId) handleClientReceiveData(packet);
+      else if (hostConnections[pid] && hostConnections[pid].open) hostConnections[pid].send(packet);
+    }
+  });
+}
+
+function handlePlayerDisconnect(peerId) {
+  delete hostConnections[peerId];
+  removeRemoteAudio(peerId);
+  if (publicState.phase === 'LOBBY') {
+    publicState.players = publicState.players.filter(p => p.id !== peerId);
+    autoBalanceRoles();
+  } else {
+    const p = publicState.players.find(p => p.id === peerId);
+    if (p && p.alive) {
+      p.alive = false;
+      addLog(`⚡ ${p.name} dropped connection.`);
+      checkHostWinCondition();
+      broadcastState();
+    }
+  }
+}
+
+function handleClientReceiveData(msg) {
+  if (msg.type === 'SECRET_ROLE') {
+    mySecretRole = msg.role;
+    myMafiaCrew = msg.mafiaCrew || [];
+    mySelectedTarget = null;
+    lastDoctorTarget = null;
+    const info = ROLES[mySecretRole] || ROLES.TOWNSPERSON;
+    document.getElementById('myRoleBadge').textContent = info.name;
+    document.getElementById('myRoleEmoji').textContent = info.emoji;
+    document.getElementById('myRoleDesc').textContent = info.desc;
+    document.getElementById('roleCardBack').className = `flip-back absolute inset-0 rounded-2xl bg-gradient-to-br ${info.color} border p-4 flex flex-col justify-between`;
+  } else if (msg.type === 'DETECTIVE_RESULT') {
+    document.getElementById('privateFeedbackBox').innerHTML = msg.isMafia
+      ? `🕵️ File Closed: <strong class="text-red-400 ml-1">${escapeHtml(msg.targetName)} IS MAFIA! 🕶️</strong>`
+      : `🕵️ File Closed: <strong class="text-emerald-400 ml-1">${escapeHtml(msg.targetName)} is clean (Not Mafia).</strong>`;
+  } else if (msg.type === 'MAFIA_CHAT') {
+    const log = document.getElementById('mafiaChatLog');
+    const row = document.createElement('div');
+    row.innerHTML = `<strong class="text-red-300">${escapeHtml(msg.sender)}:</strong> <span class="text-zinc-200">${escapeHtml(msg.text)}</span>`;
+    log.appendChild(row);
+    log.scrollTop = log.scrollHeight;
+  } else if (msg.type === 'STATE_SYNC') {
+    const prevPhase = publicState.phase;
+    publicState = msg.state;
+    if (prevPhase !== publicState.phase) {
+      mySelectedTarget = null;
+      if (publicState.phase === 'NIGHT') document.getElementById('mafiaChatLog').innerHTML = '';
+    }
+    if (voiceEnabled) {
+      publicState.players.forEach(p => { if (p.id !== myId && !mediaCalls[p.id]) initiateVoiceCall(p.id); });
+    }
+    if (publicState.phase === 'LOBBY') {
+      document.getElementById('viewGame').classList.add('hidden');
+      document.getElementById('gameOverModal').classList.add('hidden');
+      document.getElementById('viewLobby').classList.remove('hidden');
+      document.getElementById('viewLobby').classList.add('flex');
+      document.getElementById('phasePill').textContent = 'LOBBY';
+      renderLobby();
+    } else {
+      document.getElementById('viewLobby').classList.add('hidden');
+      document.getElementById('viewGame').classList.remove('hidden');
+      document.getElementById('viewGame').classList.add('flex');
+      renderActiveGame();
+    }
+    enforcePhaseVoiceRules();
+  }
+}
+
+function renderActiveGame() {
+  const phase = publicState.phase;
+  const me = publicState.players.find(p => p.id === myId);
+  const amAlive = me ? me.alive : false;
+
+  const mins = String(Math.floor(publicState.timer / 60)).padStart(2, '0');
+  const secs = String(publicState.timer % 60).padStart(2, '0');
+  document.getElementById('gameTimerText').textContent = `${mins}:${secs}`;
+  document.getElementById('phasePill').textContent = `${phase} ${publicState.dayNumber}`;
+  document.getElementById('btnHostSkipPhase').classList.toggle('hidden', !(isHost && phase !== 'GAME_OVER'));
+
+  const iconEl = document.getElementById('gamePhaseIcon');
+  const titleEl = document.getElementById('gamePhaseTitle');
+  const subEl = document.getElementById('gamePhaseSubtitle');
+  const actTitle = document.getElementById('actionPromptTitle');
+  const actDesc = document.getElementById('actionPromptDesc');
+  const feedback = document.getElementById('privateFeedbackBox');
+  const mafiaBox = document.getElementById('mafiaNightCommsBox');
+  mafiaBox.classList.add('hidden');
+
+  if (phase === 'REVEAL') {
+    iconEl.textContent = '🃏'; titleEl.textContent = 'CHECK YOUR ROLE';
+    subEl.textContent = 'Tap your role card to inspect your assignment before Night.';
+    actTitle.textContent = 'Stay Sharp'; actDesc.textContent = 'Eliminated roles stay hidden until the end.';
+    feedback.textContent = 'Night starts when timer ends.';
+  } else if (phase === 'NIGHT') {
+    iconEl.textContent = '🌃'; titleEl.textContent = `NIGHT ${publicState.dayNumber}`;
+    subEl.textContent = 'City lights out. Special roles act in secret.';
+    if (!amAlive) {
+      actTitle.textContent = '👻 Eliminated'; actDesc.textContent = 'Watch silently.'; feedback.textContent = 'Spectator mode.';
+    } else if (mySecretRole === 'MAFIA') {
+      actTitle.textContent = '🕶️ Pick Night Target';
+      actDesc.textContent = 'Tap a non-Mafia player below. Use the private Mafia chat to coordinate.';
+      mafiaBox.classList.remove('hidden');
+      document.getElementById('mafiaCrewNames').textContent = 'Crew: ' + myMafiaCrew.map(m => m.name).join(', ');
+      if (!mySelectedTarget) feedback.textContent = 'Select a target below...';
+    } else if (mySecretRole === 'DETECTIVE') {
+      actTitle.textContent = '🕵️ Investigate Suspect';
+      actDesc.textContent = 'Tap one player below to check Mafia affiliation.';
+      if (!mySelectedTarget) feedback.textContent = 'Choose a suspect...';
+    } else if (mySecretRole === 'DOCTOR') {
+      actTitle.textContent = '🩺 Protect Player';
+      actDesc.textContent = 'Tap one player (or yourself) to save tonight.';
+      if (!mySelectedTarget) feedback.textContent = 'Choose someone to protect...';
+    } else {
+      actTitle.textContent = '🛌 Lay Low';
+      actDesc.textContent = 'Tap any card below to blend in.';
+      if (!mySelectedTarget) feedback.textContent = 'Tap any card...';
+    }
+  } else if (phase === 'VIGILANTE_SHOT') {
+    iconEl.textContent = '🔫'; titleEl.textContent = 'VIGILANTE PARTING SHOT';
+    subEl.textContent = 'A fallen Vigilante is taking one final shot!';
+    if (publicState.vigilanteId === myId) {
+      actTitle.textContent = '🎯 Fire Your Shot'; actDesc.textContent = 'Tap an alive player below!'; feedback.textContent = 'Choose target now!';
+    } else {
+      actTitle.textContent = 'Duck Down'; actDesc.textContent = 'Waiting for Vigilante shot...'; feedback.textContent = 'Anyone could fall...';
+    }
+  } else if (phase === 'DAY') {
+    iconEl.textContent = '☀️'; titleEl.textContent = `DAY ${publicState.dayNumber} — DEBATE`;
+    subEl.textContent = 'Voice chat is open! Debate and spot contradictions.';
+    actTitle.textContent = 'City Debate'; actDesc.textContent = 'Eliminated roles stay secret.'; feedback.textContent = 'Voting starts after debate.';
+  } else if (phase === 'VOTE') {
+    iconEl.textContent = '⚖️'; titleEl.textContent = `DAY ${publicState.dayNumber} — VOTE`;
+    subEl.textContent = 'Tap a player card to cast your elimination vote.';
+    if (!amAlive) {
+      actTitle.textContent = '👻 Eliminated Players Cannot Vote'; actDesc.textContent = 'Watch the vote.'; feedback.textContent = 'Spectator mode.';
+    } else {
+      actTitle.textContent = 'Cast Vote'; actDesc.textContent = 'Most votes eliminates (tie = no elimination).';
+      const vName = publicState.players.find(p => p.id === publicState.votes[myId])?.name;
+      feedback.textContent = vName ? `✅ Voted to eliminate ${vName}` : 'Tap a suspect card...';
+    }
+  }
+
+  const voteCounts = {};
+  Object.values(publicState.votes || {}).forEach(tid => { voteCounts[tid] = (voteCounts[tid] || 0) + 1; });
+
+  const aliveCount = publicState.players.filter(p => p.alive).length;
+  document.getElementById('aliveCounterText').textContent = `${aliveCount} / ${publicState.players.length} Alive`;
+
+  const mafiaSet = new Set(myMafiaCrew.map(m => m.id));
+  document.getElementById('gamePlayerGrid').innerHTML = publicState.players.map(p => {
+    const isMe = p.id === myId;
+    const isCrew = mySecretRole === 'MAFIA' && mafiaSet.has(p.id);
+    const isSelected = mySelectedTarget === p.id || (phase === 'VOTE' && publicState.votes[myId] === p.id);
+    const vCount = voteCounts[p.id] || 0;
+
+    let clickable = false;
+    if (p.alive) {
+      if (phase === 'NIGHT' && amAlive) {
+        if (mySecretRole === 'MAFIA' && !isCrew) clickable = true;
+        else if (mySecretRole === 'DETECTIVE' && !isMe && !mySelectedTarget) clickable = true;
+        else if (mySecretRole === 'DOCTOR' && p.id !== lastDoctorTarget) clickable = true;
+        else if (mySecretRole === 'TOWNSPERSON' || mySecretRole === 'VIGILANTE') clickable = true;
+      } else if (phase === 'VOTE' && amAlive && !isMe) clickable = true;
+      else if (phase === 'VIGILANTE_SHOT' && publicState.vigilanteId === myId && !isMe) clickable = true;
+    }
+
+    return `
+      <div id="player-card-${p.id}"
+        onclick="${clickable ? `onPlayerCardClick('${p.id}')` : ''}"
+        class="relative rounded-2xl p-3.5 border transition flex flex-col items-center text-center
+          ${!p.alive ? 'bg-zinc-950/60 border-zinc-900 opacity-50 grayscale' : 'bg-zinc-900/95 border-zinc-800'}
+          ${clickable ? 'cursor-pointer hover:border-amber-400 hover:bg-zinc-800/90 active:scale-95' : ''}
+          ${isSelected ? 'ring-2 ring-amber-400 border-amber-400 bg-amber-950/20' : ''}
+          ${isCrew && p.alive ? 'mafia-glow' : ''}">
+        <span class="text-3xl mb-1.5">${p.alive ? p.avatar : '🪦'}</span>
+        <span class="text-xs font-bold text-white truncate w-full">${escapeHtml(p.name)} ${isMe ? '(You)' : ''}</span>
+        <span class="text-[10px] mt-1 font-semibold uppercase tracking-wider ${p.alive ? 'text-emerald-400' : 'text-red-400'}">${p.alive ? 'Alive' : 'Eliminated'}</span>
+        ${isCrew ? '<span class="mt-1 px-2 py-0.5 rounded-full text-[9px] font-bold bg-red-950 text-red-300 border border-red-500/40">🕶️ Mafia</span>' : ''}
+        ${phase === 'VOTE' && vCount > 0 ? `<span class="absolute -top-2 -right-2 px-2 py-0.5 rounded-full bg-red-600 text-white text-[11px] font-extrabold shadow">${vCount} vote${vCount > 1 ? 's' : ''}</span>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  document.getElementById('gameEventLog').innerHTML = publicState.logs.map(l => `<div class="py-0.5 border-b border-zinc-800/50">${escapeHtml(l)}</div>`).join('');
+
+  if (phase === 'GAME_OVER') {
+    document.getElementById('gameOverModal').classList.remove('hidden');
+    const townWon = publicState.winner === 'TOWN';
+    document.getElementById('winnerEmoji').textContent = townWon ? '🏆' : '🕶️';
+    document.getElementById('winnerTitle').textContent = townWon ? 'TOWN WINS!' : 'MAFIA WINS!';
+    document.getElementById('winnerSubtitle').textContent = townWon ? 'The syndicate has been eliminated.' : 'The Mafia took control of the city.';
+    document.getElementById('finalRoleRevealList').innerHTML = publicState.players.map(p => {
+      const rInfo = ROLES[publicState.revealedRoles?.[p.id] || 'TOWNSPERSON'];
+      return `<div class="flex items-center justify-between py-1 border-b border-zinc-800/70"><span class="text-zinc-200 font-medium">${p.avatar} ${escapeHtml(p.name)} ${p.alive ? '' : '🪦'}</span><span class="font-bold text-amber-300">${rInfo.emoji} ${rInfo.name}</span></div>`;
+    }).join('');
+    document.getElementById('btnBackToLobby').classList.toggle('hidden', !isHost);
+    document.getElementById('guestEndWait').classList.toggle('hidden', isHost);
+  }
+}
+
+function onPlayerCardClick(targetId) {
+  const phase = publicState.phase;
+  const target = publicState.players.find(p => p.id === targetId);
+  if (!target) return;
+
+  if (phase === 'NIGHT') {
+    mySelectedTarget = targetId;
+    if (mySecretRole === 'MAFIA') {
+      document.getElementById('privateFeedbackBox').textContent = `🕶️ Target locked: ${target.name}`;
+      sendToHost({ type: 'NIGHT_ACTION', targetId });
+    } else if (mySecretRole === 'DETECTIVE') {
+      document.getElementById('privateFeedbackBox').textContent = `🕵️ Checking ${target.name}...`;
+      sendToHost({ type: 'NIGHT_ACTION', targetId });
+    } else if (mySecretRole === 'DOCTOR') {
+      lastDoctorTarget = targetId;
+      document.getElementById('privateFeedbackBox').textContent = `🩺 Protecting ${target.name} tonight.`;
+      sendToHost({ type: 'NIGHT_ACTION', targetId });
+    } else {
+      document.getElementById('privateFeedbackBox').textContent = `🛌 Laying low near ${target.name}...`;
+    }
+    renderActiveGame();
+  } else if (phase === 'VOTE') {
+    sendToHost({ type: 'DAY_VOTE', targetId });
+  } else if (phase === 'VIGILANTE_SHOT' && publicState.vigilanteId === myId) {
+    sendToHost({ type: 'VIGILANTE_FIRE', targetId });
+  }
+}
+
+function sendMafiaChat(e) {
+  e.preventDefault();
+  const input = document.getElementById('mafiaChatInput');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  sendToHost({ type: 'MAFIA_CHAT', text });
+}
+
+function getInviteUrl() {
+  const url = new URL(window.location.href);
+  url.searchParams.set('room', roomCode);
+  return url.toString();
+}
+
+function copyInviteLink() {
+  navigator.clipboard.writeText(getInviteUrl());
+  const btn = document.getElementById('headerCodeText');
+  const old = btn.textContent;
+  btn.textContent = 'COPIED!';
+  setTimeout(() => btn.textContent = old, 1400);
+}
+
+function shareWhatsApp() {
+  const msg = `🎩 Join our Mafia game room (${roomCode}) with built-in voice chat:\n${getInviteUrl()}`;
+  window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+</script>
+</body>
+</html>
